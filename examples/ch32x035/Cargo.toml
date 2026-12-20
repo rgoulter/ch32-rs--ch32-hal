@@ -12,6 +12,7 @@ path = "src/bin/usb_compositekm_transliterated/main.rs"
 required-features = ["external-smart-keymap"]
 
 [dependencies]
+critical-section = "1.2"
 ch32-hal = { path = "../../", features = [
     "ch32x035f7p6",
     "memory-x",

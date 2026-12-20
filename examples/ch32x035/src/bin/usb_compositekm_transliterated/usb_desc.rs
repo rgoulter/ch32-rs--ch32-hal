@@ -72,13 +72,32 @@ pub const USB_DESCR_TYP_STRING: u8 = 0x03;
 pub const USB_DESCR_TYP_HID: u8 = 0x21;
 pub const USB_DESCR_TYP_REPORT: u8 = 0x22;
 
-#[repr(C)]
-pub struct USB_SETUP_REQ {
-    pub bRequestType: u8,
-    pub bRequest: u8,
-    pub wValue: u16,
-    pub wIndex: u16,
-    pub wLength: u16,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupRequest {
+    pub request_type: u8,
+    pub code: u8,
+    pub value: u16,
+    pub index: u16,
+    pub length: u16,
+}
+
+impl SetupRequest {
+    pub const fn decode(bytes: [u8; 8]) -> Self {
+        Self {
+            request_type: bytes[0],
+            code: bytes[1],
+            value: u16::from_le_bytes([bytes[2], bytes[3]]),
+            index: u16::from_le_bytes([bytes[4], bytes[5]]),
+            length: u16::from_le_bytes([bytes[6], bytes[7]]),
+        }
+    }
+}
+
+#[test]
+fn setup_decodes_all_eight_wire_bytes() {
+    let request = SetupRequest::decode([0x81, 6, 0, 0x22, 1, 2, 0x34, 0x12]);
+    assert_eq!((request.request_type, request.code, request.value, request.index, request.length),
+               (0x81, 6, 0x2200, 0x0201, 0x1234));
 }
 
 /* Device Descriptor */
@@ -299,3 +318,187 @@ pub static MySerNumInfo: [u8; 22] = [
     0x16, 0x03, b'0', 0, b'1', 0, b'2', 0, b'3', 0, b'4', 0, b'5', 0, b'6', 0, b'7', 0, b'8', 0,
     b'9', 0,
 ];
+
+/// Descriptor bytes selected by the setup packet's wValue and wIndex.
+pub fn descriptor(value: u16, index: u16) -> Option<&'static [u8]> {
+    match (value >> 8) as u8 {
+        USB_DESCR_TYP_DEVICE => Some(&MyDevDescr),
+        USB_DESCR_TYP_CONFIG => Some(&MyCfgDescr),
+        USB_DESCR_TYP_HID => match index {
+            0 => Some(&MyCfgDescr[18..27]),
+            1 => Some(&MyCfgDescr[43..52]),
+            2 => Some(&MyCfgDescr[68..77]),
+            _ => None,
+        },
+        USB_DESCR_TYP_REPORT => match index {
+            0 => Some(&KeyRepDesc),
+            1 => Some(&MouseRepDesc),
+            2 => Some(&ConsumerRepDesc),
+            _ => None,
+        },
+        USB_DESCR_TYP_STRING => match value as u8 {
+            DEF_STRING_DESC_LANG => Some(&MyLangDescr),
+            DEF_STRING_DESC_MANU => Some(&MyManuInfo),
+            DEF_STRING_DESC_PROD => Some(&MyProdInfo),
+            DEF_STRING_DESC_SERN => Some(&MySerNumInfo),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[test]
+fn descriptor_lengths_match_the_advertised_lengths() {
+    assert_eq!(descriptor(0x0100, 0).unwrap().len(), DEF_USBD_DEVICE_DESC_LEN() as usize);
+    assert_eq!(descriptor(0x0200, 0).unwrap().len(), DEF_USBD_CONFIG_DESC_LEN() as usize);
+    for interface in 0..3 {
+        let hid = descriptor(0x2100, interface).unwrap();
+        assert_eq!(&hid[..2], &[9, 0x21]);
+        assert_eq!(descriptor(0x2200, interface).unwrap().len(), u16::from_le_bytes([hid[7], hid[8]]) as usize);
+    }
+    for index in 0..4 {
+        let string = descriptor(0x0300 + index, 0x409).unwrap();
+        assert_eq!(usize::from(string[0]), string.len());
+    }
+    for (value, index) in [(0x0304, 0), (0x2100, 3), (0x2200, 256), (0x0600, 0)] {
+        assert!(descriptor(value, index).is_none());
+    }
+}
+
+/// Consume at most one control packet from the selected descriptor.
+pub fn descriptor_packet<'a>(remaining: &mut &'a [u8], requested: u16) -> &'a [u8] {
+    let count = remaining.len().min(usize::from(requested)).min(DEF_USBD_UEP0_SIZE);
+    let (packet, tail) = remaining.split_at(count);
+    *remaining = tail;
+    packet
+}
+
+#[test]
+fn configuration_transfer_respects_short_requests_and_packet_boundaries() {
+    for size in [0, 1, 63, 64, 65, 84, 255] {
+        let mut rest = &MyCfgDescr[..size.min(MyCfgDescr.len())];
+        let first = descriptor_packet(&mut rest, size as u16);
+        assert_eq!(first, &MyCfgDescr[..size.min(64)]);
+        let second = descriptor_packet(&mut rest, 64);
+        assert_eq!(second, &MyCfgDescr[first.len()..size.min(84)]);
+        assert!(descriptor_packet(&mut rest, 64).is_empty());
+    }
+}
+
+pub enum HidReply {
+    Status,
+    Byte(u8),
+    Stall,
+}
+
+pub struct HidSettings {
+    idle: [u8; 3],
+    protocol: [u8; 3],
+}
+
+impl HidSettings {
+    pub const fn new() -> Self {
+        Self { idle: [0; 3], protocol: [0; 3] }
+    }
+
+    pub fn handle(&mut self, request: SetupRequest) -> HidReply {
+        if request.code == HID_SET_REPORT {
+            // The OUT stage consumes the LED byte.
+            return HidReply::Status;
+        }
+        let index = usize::from(request.index);
+        if index >= self.idle.len() {
+            return HidReply::Stall;
+        }
+        match request.code {
+            HID_SET_IDLE => self.idle[index] = (request.value >> 8) as u8,
+            HID_SET_PROTOCOL => self.protocol[index] = request.value as u8,
+            HID_GET_IDLE => return HidReply::Byte(self.idle[index]),
+            HID_GET_PROTOCOL => return HidReply::Byte(self.protocol[index]),
+            _ => return HidReply::Stall,
+        }
+        HidReply::Status
+    }
+}
+
+#[test]
+fn class_requests_keep_interface_settings_independent() {
+    let mut settings = HidSettings::new();
+    let mut request = SetupRequest::decode([0x21, HID_SET_IDLE, 1, 7, 2, 0, 0, 0]);
+    assert!(matches!(settings.handle(request), HidReply::Status));
+    request.code = HID_GET_IDLE;
+    assert!(matches!(settings.handle(request), HidReply::Byte(7)));
+    request.index = 0;
+    assert!(matches!(settings.handle(request), HidReply::Byte(0)));
+    request.index = 256;
+    assert!(matches!(settings.handle(request), HidReply::Stall));
+    request.code = HID_SET_REPORT;
+    assert!(matches!(settings.handle(request), HidReply::Status));
+}
+
+/// Progress of the control transfer currently being serviced by EP0.
+pub struct ControlTransfer {
+    pub request: SetupRequest,
+    remaining: u16,
+    descriptor_tail: &'static [u8],
+}
+
+impl ControlTransfer {
+    pub const fn new(request: SetupRequest) -> Self {
+        Self { request, remaining: request.length, descriptor_tail: &[] }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.remaining == 0
+    }
+
+    pub fn limit(&mut self, available: u16) {
+        self.remaining = self.remaining.min(available);
+    }
+
+    pub fn select_descriptor(&mut self, bytes: &'static [u8]) {
+        self.remaining = usize::from(self.remaining).min(bytes.len()) as u16;
+        self.descriptor_tail = &bytes[..usize::from(self.remaining)];
+    }
+
+    // SETUP stages descriptor bytes before the common IN path charges them.
+    pub fn stage_descriptor(&mut self) -> &'static [u8] {
+        descriptor_packet(&mut self.descriptor_tail, self.remaining)
+    }
+
+    pub fn advance_in(&mut self, available: u16) -> u16 {
+        let count = self.remaining.min(available).min(DEF_USBD_UEP0_SIZE as u16);
+        self.remaining -= count;
+        count
+    }
+}
+
+#[test]
+fn setup_supersedes_an_unfinished_descriptor_read() {
+    let request = SetupRequest::decode([0x80, 6, 0, 2, 0, 0, 255, 0]);
+    let mut ep0 = ControlTransfer::new(request);
+    ep0.select_descriptor(&MyCfgDescr);
+    assert_eq!(ep0.stage_descriptor(), &MyCfgDescr[..64]);
+    assert_eq!(ep0.advance_in(64), 64);
+    assert_eq!(ep0.remaining, 20);
+
+    ep0 = ControlTransfer::new(SetupRequest { length: 8, ..request });
+    assert!(ep0.stage_descriptor().is_empty());
+    assert_eq!(ep0.remaining, 8);
+    ep0.select_descriptor(&MyDevDescr);
+    assert_eq!(ep0.stage_descriptor(), &MyDevDescr[..8]);
+    assert_eq!(ep0.advance_in(64), 8);
+    assert!(ep0.finished());
+}
+
+#[test]
+fn descriptor_continuation_and_status_stage_account_once() {
+    let mut ep0 = ControlTransfer::new(SetupRequest::decode([0x80, 6, 0, 2, 0, 0, 65, 0]));
+    ep0.select_descriptor(&MyCfgDescr);
+    for (start, end) in [(0, 64), (64, 65), (65, 65)] {
+        let packet = ep0.stage_descriptor();
+        assert_eq!(packet, &MyCfgDescr[start..end]);
+        assert_eq!(ep0.advance_in(packet.len() as u16), (end - start) as u16);
+    }
+    assert!(ep0.finished());
+}

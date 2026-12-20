@@ -5,12 +5,13 @@
 #![allow(non_snake_case, non_upper_case_globals, non_camel_case_types, dead_code)]
 
 use core::fmt::Write;
-use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
+use core::ptr::{read_volatile, write_volatile};
 
 use ch32_hal::pac;
 use ch32_hal::pac::{AFIO, EXTI, FLASH, GPIOA, GPIOB, GPIOC, PFIC, RCC, SYSTICK, TIM3, USART1};
 
-use crate::system_ch32x035::SystemCoreClock;
+use crate::system_ch32x035::system_core_clock;
 
 pub const ENABLE: bool = true;
 pub const DISABLE: bool = false;
@@ -64,7 +65,6 @@ pub const GPIO_Mode_Out_PP: u32 = 0x10;
 pub const GPIO_Mode_AF_PP: u32 = 0x18;
 pub const GPIO_Speed_50MHz: u32 = 3;
 pub const Bit_RESET: u8 = 0;
-pub const Bit_SET: u8 = 1;
 
 /* TIM */
 pub const TIM_IT_Update: u16 = 0x0001;
@@ -116,12 +116,12 @@ pub struct GPIO_InitTypeDef {
 }
 
 pub const NVIC_PriorityGroup_1: u32 = 0x01;
-static mut NVIC_Priority_Group: u32 = 0;
+static NVIC_Priority_Group: AtomicU32 = AtomicU32::new(0);
 
 /* ---- ch32x035_misc.c / core_riscv.h ---- */
 
-pub unsafe fn NVIC_PriorityGroupConfig(NVIC_PriorityGroup: u32) {
-    write_volatile(addr_of_mut!(NVIC_Priority_Group), NVIC_PriorityGroup);
+pub fn NVIC_PriorityGroupConfig(NVIC_PriorityGroup: u32) {
+    NVIC_Priority_Group.store(NVIC_PriorityGroup, Ordering::Relaxed);
 }
 
 pub unsafe fn NVIC_SetPriority(irqn: u32, priority: u8) {
@@ -147,7 +147,7 @@ pub unsafe fn NVIC_DisableIRQ(irqn: u32) {
 
 /* INTSYSCR_INEST is enabled in the C build, so only the nesting branch is kept. */
 pub unsafe fn NVIC_Init(init: &NVIC_InitTypeDef) {
-    if read_volatile(addr_of!(NVIC_Priority_Group)) == NVIC_PriorityGroup_1 {
+    if NVIC_Priority_Group.load(Ordering::Relaxed) == NVIC_PriorityGroup_1 {
         if init.NVIC_IRQChannelPreemptionPriority == 1 {
             NVIC_SetPriority(
                 init.NVIC_IRQChannel,
@@ -185,14 +185,16 @@ pub unsafe fn __disable_irq() {
 
 unsafe fn _SEV() {
     let sctlr = PFIC.sctlr();
-    let t = sctlr.read().0;
-    sctlr.write_value(pac::pfic::regs::Sctlr(sctlr.read().0 | (1 << 3) | (1 << 5)));
-    sctlr.write_value(pac::pfic::regs::Sctlr((sctlr.read().0 & !(1 << 5)) | (t & (1 << 5))));
+    let t = sctlr.read().setevent();
+    sctlr.modify(|w| {
+        w.set_wfitowfe(true);
+        w.set_setevent(true);
+    });
+    sctlr.modify(|w| w.set_setevent(t));
 }
 
 unsafe fn _WFE() {
-    let sctlr = PFIC.sctlr();
-    sctlr.write_value(pac::pfic::regs::Sctlr(sctlr.read().0 | (1 << 3)));
+    PFIC.sctlr().modify(|w| w.set_wfitowfe(true));
     core::arch::asm!("wfi");
 }
 
@@ -239,7 +241,7 @@ pub unsafe fn GPIO_Init_GPIOC(init: &GPIO_InitTypeDef) {
             tmpreg &= !(0x0F << pos);
             tmpreg |= currentmode << pos;
             if init.GPIO_Mode == GPIO_Mode_IPU {
-                GPIOC.bsxr().write_value(pac::gpio::regs::Bsxr(1 << pinpos));
+                GPIOC.bsxr().write(|w| w.set_bs(pinpos as usize, true));
             }
         }
     }
@@ -265,9 +267,9 @@ pub unsafe fn GPIO_Init_GPIOB(init: &GPIO_InitTypeDef) {
 
 /* Full transliteration of the SDK's GPIO_Init (ch32x035_gpio.c), used by the
  * keyboard code. Pins 0-7 go to CFGLR, 8-15 to CFGHR, 16+ to CFGXR. */
-static mut CFGHR_tmpA: u32 = 0x44444444;
-static mut CFGHR_tmpB: u32 = 0x44444444;
-static mut CFGHR_tmpC: u32 = 0x44444444;
+static CFGHR_tmpA: AtomicU32 = AtomicU32::new(0x44444444);
+static CFGHR_tmpB: AtomicU32 = AtomicU32::new(0x44444444);
+static CFGHR_tmpC: AtomicU32 = AtomicU32::new(0x44444444);
 
 pub unsafe fn GPIO_Init(GPIOx: pac::gpio::Gpio, init: &GPIO_InitTypeDef) {
     let mut currentmode = init.GPIO_Mode & 0x0F;
@@ -286,9 +288,9 @@ pub unsafe fn GPIO_Init(GPIOx: pac::gpio::Gpio, init: &GPIO_InitTypeDef) {
                 tmpreg &= !pinmask;
                 tmpreg |= currentmode << pos;
                 if init.GPIO_Mode == GPIO_Mode_IPD {
-                    GPIOx.bcr().write_value(pac::gpio::regs::Bcr(1 << pinpos));
+                    GPIOx.bcr().write(|w| w.set_br(pinpos as usize, true));
                 } else if init.GPIO_Mode == GPIO_Mode_IPU {
-                    GPIOx.bshr().write_value(pac::gpio::regs::Bshr(1 << pinpos));
+                    GPIOx.bshr().write(|w| w.set_bs(pinpos as usize, true));
                 }
             }
         }
@@ -299,11 +301,11 @@ pub unsafe fn GPIO_Init(GPIOx: pac::gpio::Gpio, init: &GPIO_InitTypeDef) {
         let mut tmpreg;
         if read_volatile(0x1FFFF704 as *const u32) & 0x000000F0 == 0 {
             tmpreg = if GPIOx.as_ptr() == GPIOA.as_ptr() {
-                read_volatile(addr_of!(CFGHR_tmpA))
+                CFGHR_tmpA.load(Ordering::Relaxed)
             } else if GPIOx.as_ptr() == GPIOB.as_ptr() {
-                read_volatile(addr_of!(CFGHR_tmpB))
+                CFGHR_tmpB.load(Ordering::Relaxed)
             } else {
-                read_volatile(addr_of!(CFGHR_tmpC))
+                CFGHR_tmpC.load(Ordering::Relaxed)
             };
         } else {
             tmpreg = GPIOx.cfghr().read().0;
@@ -317,10 +319,10 @@ pub unsafe fn GPIO_Init(GPIOx: pac::gpio::Gpio, init: &GPIO_InitTypeDef) {
                 tmpreg &= !pinmask;
                 tmpreg |= currentmode << pos;
                 if init.GPIO_Mode == GPIO_Mode_IPD {
-                    GPIOx.bcr().write_value(pac::gpio::regs::Bcr(1 << (pinpos + 0x08)));
+                    GPIOx.bcr().write(|w| w.set_br((pinpos + 0x08) as usize, true));
                 }
                 if init.GPIO_Mode == GPIO_Mode_IPU {
-                    GPIOx.bshr().write_value(pac::gpio::regs::Bshr(1 << (pinpos + 0x08)));
+                    GPIOx.bshr().write(|w| w.set_bs((pinpos + 0x08) as usize, true));
                 }
             }
         }
@@ -330,11 +332,11 @@ pub unsafe fn GPIO_Init(GPIOx: pac::gpio::Gpio, init: &GPIO_InitTypeDef) {
         // writes the shadow back. Replicated as written.
         if read_volatile(0x1FFFF704 as *const u32) & ((0x000000F0u32 == 0) as u32) != 0 {
             if GPIOx.as_ptr() == GPIOA.as_ptr() {
-                write_volatile(addr_of_mut!(CFGHR_tmpA), tmpreg);
+                CFGHR_tmpA.store(tmpreg, Ordering::Relaxed);
             } else if GPIOx.as_ptr() == GPIOB.as_ptr() {
-                write_volatile(addr_of_mut!(CFGHR_tmpB), tmpreg);
+                CFGHR_tmpB.store(tmpreg, Ordering::Relaxed);
             } else {
-                write_volatile(addr_of_mut!(CFGHR_tmpC), tmpreg);
+                CFGHR_tmpC.store(tmpreg, Ordering::Relaxed);
             }
         }
     }
@@ -350,10 +352,10 @@ pub unsafe fn GPIO_Init(GPIOx: pac::gpio::Gpio, init: &GPIO_InitTypeDef) {
                 tmpreg &= !pinmask;
                 tmpreg |= currentmode << pos;
                 if init.GPIO_Mode == GPIO_Mode_IPD {
-                    GPIOx.bcr().write_value(pac::gpio::regs::Bcr(1 << (pinpos + 0x10)));
+                    GPIOx.bcr().write(|w| w.set_br((pinpos + 0x10) as usize, true));
                 }
                 if init.GPIO_Mode == GPIO_Mode_IPU {
-                    GPIOx.bsxr().write_value(pac::gpio::regs::Bsxr(1 << pinpos));
+                    GPIOx.bsxr().write(|w| w.set_bs(pinpos as usize, true));
                 }
             }
         }
@@ -372,15 +374,6 @@ pub unsafe fn GPIO_ResetBits(GPIOx: pac::gpio::Gpio, pin: u32) {
     GPIOx.bcr().write_value(pac::gpio::regs::Bcr(pin));
 }
 
-/* ch32x035_gpio.c: GPIO_ReadInputDataBit */
-pub unsafe fn GPIO_ReadInputDataBit(GPIOx: pac::gpio::Gpio, pin: u32) -> u8 {
-    if GPIOx.indr().read().0 & pin != Bit_RESET as u32 {
-        Bit_SET
-    } else {
-        Bit_RESET
-    }
-}
-
 /* ch32x035_gpio.c: GPIO_WriteBit */
 pub unsafe fn GPIO_WriteBit(GPIOx: pac::gpio::Gpio, pin: u32, bit_val: u8) {
     if bit_val != Bit_RESET {
@@ -393,67 +386,14 @@ pub unsafe fn GPIO_WriteBit(GPIOx: pac::gpio::Gpio, pin: u32, bit_val: u8) {
 
 /* ch32x035_gpio.c: GPIO_PinRemapConfig */
 pub const GPIO_Remap_SWJ_Disable: u32 = 0x08300400;
-const DBGAFR_POSITION_MASK: u32 = 0x000F0000;
-const DBGAFR_SWJCFG_MASK: u32 = 0xF0FFFFFF;
-const DBGAFR_TIM1RP_MASK: u32 = 0x00400000;
-const DBGAFR_LOCATION_MASK: u32 = 0x00200000;
-const DBGAFR_NUMBITS_MASK: u32 = 0x00100000;
 
+/* Only GPIO_Remap_SWJ_Disable is used: clear bits [27:24] (mask 0xF0FFFFFF), then set SW_CFG to 0b100. */
 pub unsafe fn GPIO_PinRemapConfig(remap: u32, new_state: FunctionalState) {
-    let mut tmpreg = AFIO.pcfr1().read().0;
-    let tmpmask = (remap & DBGAFR_POSITION_MASK) >> 0x10;
-    let tmp = remap & 0xFFFF;
-
-    /* Clear bit */
-    if remap & 0x08000000 == 0x08000000 {
-        /* 3bit */
-        if remap & (DBGAFR_LOCATION_MASK | DBGAFR_NUMBITS_MASK)
-            == (DBGAFR_LOCATION_MASK | DBGAFR_NUMBITS_MASK)
-        {
-            /* [26:24] SDI */
-            tmpreg &= DBGAFR_SWJCFG_MASK;
-            AFIO.pcfr1().write_value(pac::afio::regs::Pcfr1(
-                AFIO.pcfr1().read().0 & DBGAFR_SWJCFG_MASK,
-            ));
-        } else if remap & DBGAFR_TIM1RP_MASK == DBGAFR_TIM1RP_MASK {
-            /* [31:16] 3bit */
-            let tmp1 = 0x07u32 << 15;
-            tmpreg &= !tmp1;
-            if new_state != DISABLE {
-                tmpreg |= tmp << 15;
-            }
-            AFIO.pcfr1().write_value(pac::afio::regs::Pcfr1(tmpreg));
-            return;
-        } else if remap & (DBGAFR_LOCATION_MASK | DBGAFR_NUMBITS_MASK) == DBGAFR_LOCATION_MASK {
-            /* [31:16] 3bit */
-            let tmp1 = 0x07u32 << (tmpmask + 0x10);
-            tmpreg &= !tmp1;
-        } else {
-            /* [15:0] 3bit */
-            let tmp1 = 0x07u32 << tmpmask;
-            tmpreg &= !tmp1;
-        }
-    } else if remap & (DBGAFR_LOCATION_MASK | DBGAFR_NUMBITS_MASK)
-        == (DBGAFR_LOCATION_MASK | DBGAFR_NUMBITS_MASK)
-    {
-        /* [31:16] 2bit */
-        let tmp1 = 0x03u32 << (tmpmask + 0x10);
-        tmpreg &= !tmp1;
-    } else if remap & DBGAFR_NUMBITS_MASK == DBGAFR_NUMBITS_MASK {
-        /* [15:0] 2bit */
-        let tmp1 = 0x03u32 << tmpmask;
-        tmpreg &= !tmp1;
-    } else {
-        /* [31:0] 1bit */
-        tmpreg &= !(tmp << (((remap & 0x00FFFFFF) >> 0x15) * 0x10));
-    }
-
-    /* Set bit */
+    debug_assert!(remap == GPIO_Remap_SWJ_Disable);
+    AFIO.pcfr1().modify(|w| w.0 &= 0xF0FF_FFFF);
     if new_state != DISABLE {
-        tmpreg |= tmp << (((remap & 0x00FFFFFF) >> 0x15) * 0x10);
+        AFIO.pcfr1().modify(|w| w.set_sw_cfg(0b100));
     }
-
-    AFIO.pcfr1().write_value(pac::afio::regs::Pcfr1(tmpreg));
 }
 
 pub unsafe fn GPIO_EXTILineConfig(port_source: u8, pin_source: u16) {
@@ -468,16 +408,25 @@ pub unsafe fn GPIO_EXTILineConfig(port_source: u8, pin_source: u16) {
 /* ---- ch32x035_exti.c ---- */
 
 pub unsafe fn EXTI_Init(init: &EXTI_InitTypeDef) {
-    // The SDK adds the mode/trigger offset to EXTI_BASE and ORs the line into
-    // that register; offsets 0x04/0x08/0x0C are EVENR/RTENR/FTENR.
-    let base = EXTI.as_ptr() as usize;
+    // The SDK adds EXTI_Mode (0x00 INTENR / 0x04 EVENR) and EXTI_Trigger
+    // (0x08 RTENR / 0x0C FTENR) to EXTI_BASE and ORs the line into that register.
+    let set_mode = |set: bool| {
+        if init.EXTI_Mode == EXTI_Mode_Event {
+            let r = EXTI.evenr();
+            let v = r.read().0;
+            r.write_value(pac::exti::regs::Evenr(if set { v | init.EXTI_Line } else { v & !init.EXTI_Line }));
+        } else {
+            let r = EXTI.intenr();
+            let v = r.read().0;
+            r.write_value(pac::exti::regs::Intenr(if set { v | init.EXTI_Line } else { v & !init.EXTI_Line }));
+        }
+    };
     if init.EXTI_LineCmd != DISABLE {
         let intenr = EXTI.intenr();
         intenr.write_value(pac::exti::regs::Intenr(intenr.read().0 & !init.EXTI_Line));
         let evenr = EXTI.evenr();
         evenr.write_value(pac::exti::regs::Evenr(evenr.read().0 & !init.EXTI_Line));
-        let mut tmp = base + init.EXTI_Mode as usize;
-        write_volatile(tmp as *mut u32, read_volatile(tmp as *const u32) | init.EXTI_Line);
+        set_mode(true);
 
         let rtenr = EXTI.rtenr();
         rtenr.write_value(pac::exti::regs::Rtenr(rtenr.read().0 & !init.EXTI_Line));
@@ -486,13 +435,13 @@ pub unsafe fn EXTI_Init(init: &EXTI_InitTypeDef) {
         if init.EXTI_Trigger == EXTI_Trigger_Rising_Falling {
             rtenr.write_value(pac::exti::regs::Rtenr(rtenr.read().0 | init.EXTI_Line));
             ftenr.write_value(pac::exti::regs::Ftenr(ftenr.read().0 | init.EXTI_Line));
+        } else if init.EXTI_Trigger == EXTI_Trigger_Falling {
+            ftenr.write_value(pac::exti::regs::Ftenr(ftenr.read().0 | init.EXTI_Line));
         } else {
-            tmp = base + init.EXTI_Trigger as usize;
-            write_volatile(tmp as *mut u32, read_volatile(tmp as *const u32) | init.EXTI_Line);
+            rtenr.write_value(pac::exti::regs::Rtenr(rtenr.read().0 | init.EXTI_Line));
         }
     } else {
-        let tmp = base + init.EXTI_Mode as usize;
-        write_volatile(tmp as *mut u32, read_volatile(tmp as *const u32) & !init.EXTI_Line);
+        set_mode(false);
     }
 }
 
@@ -527,9 +476,7 @@ pub unsafe fn TIM_ITConfig_TIM3(it: u16, new_state: FunctionalState) {
 }
 
 pub unsafe fn TIM_Cmd_TIM3(new_state: FunctionalState) {
-    let r = TIM3.ctlr1();
-    let v = r.read().0;
-    r.write_value(pac::timer::regs::Ctlr1Gp(if new_state { v | 0x0001 } else { v & !0x0001 }));
+    TIM3.ctlr1().modify(|w| w.set_cen(new_state));
 }
 
 pub unsafe fn TIM_GetITStatus_TIM3(it: u16) -> bool {
@@ -577,14 +524,13 @@ pub unsafe fn PWR_EnterSTOPMode(stop_entry: u8) {
     tmpreg &= CTLR_DS_MASK;
     write_volatile(pwr_ctlr(), tmpreg);
 
-    let sctlr = PFIC.sctlr();
-    sctlr.write_value(pac::pfic::regs::Sctlr(sctlr.read().0 | (1 << 2)));
+    PFIC.sctlr().modify(|w| w.set_sleepdeep(true));
     if stop_entry == 0x01 {
         core::arch::asm!("wfi");
     } else {
         __WFE();
     }
-    sctlr.write_value(pac::pfic::regs::Sctlr(sctlr.read().0 & !(1 << 2)));
+    PFIC.sctlr().modify(|w| w.set_sleepdeep(false));
 }
 
 /* ---- ch32x035_flash.c ---- */
@@ -604,8 +550,7 @@ pub unsafe fn FLASH_Unlock() {
 
 /* ch32x035_flash.c: FLASH_Lock */
 pub unsafe fn FLASH_Lock() {
-    let r = FLASH.ctlr();
-    r.write_value(pac::flash::regs::Ctlr(r.read().0 | CR_LOCK_Set));
+    FLASH.ctlr().modify(|w| w.set_lock(true));
 }
 
 /* ch32x035_flash.c: SystemReset_StartMode */
@@ -616,10 +561,9 @@ pub unsafe fn SystemReset_StartMode(mode: u32) {
     FLASH.boot_modekeyp().write_value(pac::flash::regs::BootModekeyp(FLASH_KEY1));
     FLASH.boot_modekeyp().write_value(pac::flash::regs::BootModekeyp(FLASH_KEY2));
 
-    let r = FLASH.statr();
-    r.write_value(pac::flash::regs::Statr(r.read().0 & !(1 << 14)));
+    FLASH.statr().modify(|w| w.set_boot_mode(false));
     if mode == Start_Mode_BOOT {
-        r.write_value(pac::flash::regs::Statr(r.read().0 | (1 << 14)));
+        FLASH.statr().modify(|w| w.set_boot_mode(true));
     }
 
     FLASH_Lock();
@@ -633,35 +577,38 @@ pub unsafe fn DBGMCU_GetCHIPID() -> u32 {
 
 /* ---- debug.c ---- */
 
-static mut p_us: u8 = 0;
-static mut p_ms: u16 = 0;
+static p_us: AtomicU8 = AtomicU8::new(0);
+static p_ms: AtomicU16 = AtomicU16::new(0);
 
-pub unsafe fn Delay_Init() {
-    write_volatile(addr_of_mut!(p_us), (SystemCoreClock / 8_000_000) as u8);
-    write_volatile(addr_of_mut!(p_ms), (read_volatile(addr_of!(p_us)) as u16) * 1000);
+pub fn Delay_Init() {
+    let us = (system_core_clock() / 8_000_000) as u8;
+    p_us.store(us, Ordering::Relaxed);
+    p_ms.store((us as u16) * 1000, Ordering::Relaxed);
 }
 
 unsafe fn delay_ticks(i: u32) {
-    use pac::systick::regs::{Ctlr, Sr};
-    SYSTICK.sr().write_value(Sr(SYSTICK.sr().read().0 & !(1 << 0)));
+    SYSTICK.sr().modify(|w| w.set_cntif(false));
     SYSTICK.cmp().write_value(i as u64);
-    SYSTICK.ctlr().write_value(Ctlr(SYSTICK.ctlr().read().0 | (1 << 4)));
-    SYSTICK.ctlr().write_value(Ctlr(SYSTICK.ctlr().read().0 | (1 << 5) | (1 << 0)));
-    while SYSTICK.sr().read().0 & (1 << 0) != (1 << 0) {}
-    SYSTICK.ctlr().write_value(Ctlr(SYSTICK.ctlr().read().0 & !(1 << 0)));
+    SYSTICK.ctlr().modify(|w| w.set_mode(pac::systick::vals::Mode::DOWNCOUNT));
+    SYSTICK.ctlr().modify(|w| {
+        w.set_init(true);
+        w.set_ste(true);
+    });
+    while !SYSTICK.sr().read().cntif() {}
+    SYSTICK.ctlr().modify(|w| w.set_ste(false));
 }
 
 pub unsafe fn Delay_Us(n: u32) {
-    delay_ticks(n * read_volatile(addr_of!(p_us)) as u32);
+    delay_ticks(n * p_us.load(Ordering::Relaxed) as u32);
 }
 
 pub unsafe fn Delay_Ms(n: u32) {
-    delay_ticks(n * read_volatile(addr_of!(p_ms)) as u32);
+    delay_ticks(n * p_ms.load(Ordering::Relaxed) as u32);
 }
 
 /* DEBUG == DEBUG_UART1: TX on PB10 */
 pub unsafe fn USART_Printf_Init(baudrate: u32) {
-    use pac::usart::regs::{Brr, Ctlr1, Ctlr2, Ctlr3};
+    use pac::usart::regs::Brr;
 
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_USART1, ENABLE);
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
@@ -672,25 +619,27 @@ pub unsafe fn USART_Printf_Init(baudrate: u32) {
     });
 
     // USART_Init(USART1, ...): 8N1, no flow control, Tx only
-    let ctlr2 = USART1.ctlr2().read().0 & !0x3000;
-    USART1.ctlr2().write_value(Ctlr2(ctlr2));
-    USART1.ctlr1().write_value(Ctlr1(USART1.ctlr1().read().0 | 0x0008));
-    USART1.ctlr3().write_value(Ctlr3(USART1.ctlr3().read().0 & !0x0300));
-    let apbclock = SystemCoreClock;
+    USART1.ctlr2().modify(|w| w.set_stop(0));
+    USART1.ctlr1().modify(|w| w.set_te(true));
+    USART1.ctlr3().modify(|w| {
+        w.set_rtse(false);
+        w.set_ctse(false);
+    });
+    let apbclock = system_core_clock();
     let integerdivider = (25 * apbclock) / (4 * baudrate);
     let mut tmpreg = (integerdivider / 100) << 4;
     let fractionaldivider = integerdivider - (100 * (tmpreg >> 4));
     tmpreg |= (((fractionaldivider * 16) + 50) / 100) & 0x0F;
     USART1.brr().write_value(Brr(tmpreg as _));
     // USART_Cmd(USART1, ENABLE)
-    USART1.ctlr1().write_value(Ctlr1(USART1.ctlr1().read().0 | 0x2000));
+    USART1.ctlr1().modify(|w| w.set_ue(true));
 }
 
 /* _write() for UART1 */
 unsafe fn _write(buf: &[u8]) {
     use pac::usart::regs::Datar;
     for b in buf {
-        while USART1.statr().read().0 & 0x0040 == 0 {}
+        while !USART1.statr().read().tc() {}
         USART1.datar().write_value(Datar((*b as u32 & 0x1FF) as _));
     }
 }

@@ -50,6 +50,35 @@ pub struct KeymapInputEvent {
     pub value: u16,
 }
 
+impl KeymapInputEvent {
+    pub fn from_key_state(index: u32, pressed: bool) -> Self {
+        Self {
+            event_type: if pressed {
+                KeymapInputEventType::KeymapEventPress
+            } else {
+                KeymapInputEventType::KeymapEventRelease
+            },
+            value: index as u16,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_key_state_to_the_ffi_event() {
+        for (index, pressed, event_type, value) in [
+            (0, true, 0, 0), (47, false, 1, 47),
+            (65535, false, 1, 65535), (65536, true, 0, 0),
+        ] {
+            let event = KeymapInputEvent::from_key_state(index, pressed);
+            assert_eq!((event.event_type as u32, event.value), (event_type, value));
+        }
+    }
+}
+
 // C: smart_keymap.h: KeymapHidMouseReport
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -71,12 +100,38 @@ pub struct KeymapHidReport {
     pub mouse: KeymapHidMouseReport,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct UsbPackets {
+    pub keyboard: [u8; KEYMAP_HID_REPORT_KEYBOARD_LEN],
+    pub consumer: [u8; KEYMAP_HID_REPORT_CONSUMER_LEN],
+    pub mouse: [u8; 4],
+}
+
+impl UsbPackets {
+    pub const RELEASED: Self = Self {
+        keyboard: [0; KEYMAP_HID_REPORT_KEYBOARD_LEN],
+        consumer: [0; KEYMAP_HID_REPORT_CONSUMER_LEN],
+        mouse: [0; 4],
+    };
+}
+
+impl From<KeymapHidReport> for UsbPackets {
+    fn from(report: KeymapHidReport) -> Self {
+        let mouse = report.mouse;
+        Self {
+            keyboard: report.keyboard,
+            consumer: report.consumer,
+            mouse: [mouse.pressed_buttons, mouse.x as u8, mouse.y as u8, mouse.vertical_scroll as u8],
+        }
+    }
+}
+
 // C: smart_keymap.h: `void (*callback_fn)(void)`
 pub type KeymapCallbackFn = Option<unsafe extern "C" fn()>;
 
 // Full-header mirror: the C call graph uses a subset of these.
 #[allow(dead_code)]
-#[link(name = "smart_keymap", kind = "static")]
+#[cfg_attr(not(test), link(name = "smart_keymap", kind = "static"))]
 unsafe extern "C" {
     pub fn keymap_init();
     pub fn keymap_set_ms_per_tick(ms_per_tick: u8);
@@ -108,4 +163,19 @@ unsafe extern "C" {
         recv_byte: u8,
         event: *mut KeymapInputEvent,
     ) -> bool;
+}
+
+#[test]
+fn usb_packets_preserve_rollover_and_signed_mouse_bytes() {
+    let packets = UsbPackets::from(KeymapHidReport {
+        keyboard: [2, 0, 1, 1, 1, 1, 1, 1],
+        custom: [255; 6],
+        consumer: [0, 128, 255, 1],
+        mouse: KeymapHidMouseReport {
+            pressed_buttons: 5, x: -128, y: 127, vertical_scroll: -1, horizontal_scroll: 42,
+        },
+    });
+    assert_eq!(packets.keyboard, [2, 0, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(packets.consumer, [0, 128, 255, 1]);
+    assert_eq!(packets.mouse, [5, 128, 127, 255]);
 }

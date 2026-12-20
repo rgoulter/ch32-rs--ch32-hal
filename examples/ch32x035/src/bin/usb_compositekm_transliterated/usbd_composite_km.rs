@@ -1,12 +1,16 @@
 //! usbd_composite_km.c: USB keyboard and mouse processing.
 #![allow(non_snake_case, non_upper_case_globals, dead_code)]
 
-use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, read_volatile, write_volatile};
+use core::cell::Cell;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+use critical_section::Mutex;
 
 use crate::ch32x035_usbfs_device::*;
+use crate::isr_cell::IsrOwned;
 use crate::printf;
 use crate::smart_keymap::{
-    KeymapHidMouseReport, KeymapHidReport, KEYMAP_HID_REPORT_CONSUMER_LEN,
+    KeymapHidMouseReport, KeymapHidReport, UsbPackets, KEYMAP_HID_REPORT_CONSUMER_LEN,
 };
 use crate::sdk::*;
 use crate::system_ch32x035::*;
@@ -14,10 +18,9 @@ use crate::system_ch32x035::*;
 /* Global Variable Definition */
 
 /* Keyboard */
-pub static mut KB_Scan_Done: u8 = 0x00;
-pub static mut KB_Scan_Result: u16 = 1 << 0 | 1 << 1 | 1 << 3 | 1 << 11;
-pub static mut KB_Scan_Last_Result: u16 = 1 << 0 | 1 << 1 | 1 << 3 | 1 << 11;
-pub static mut hid_report: KeymapHidReport = KeymapHidReport {
+pub static KB_Scan_Done: AtomicU8 = AtomicU8::new(0x00);
+// Report scratch space for keymap_tick, used only by the TIM3 handler.
+static hid_report: IsrOwned<KeymapHidReport> = IsrOwned::new(KeymapHidReport {
     keyboard: [0; 8],
     custom: [0; 6],
     consumer: [0; KEYMAP_HID_REPORT_CONSUMER_LEN],
@@ -28,29 +31,15 @@ pub static mut hid_report: KeymapHidReport = KeymapHidReport {
         vertical_scroll: 0,
         horizontal_scroll: 0,
     },
-};
-pub static mut KB_Data_Pack: [u8; 8] = [0x00; 8];
-pub static mut PREV_KB_Data_Pack: [u8; 8] = [0x00; 8];
-pub static mut Consumer_Data_Pack: [u8; KEYMAP_HID_REPORT_CONSUMER_LEN] = [0x00; KEYMAP_HID_REPORT_CONSUMER_LEN];
-pub static mut PREV_Consumer_Data_Pack: [u8; KEYMAP_HID_REPORT_CONSUMER_LEN] =
-    [0x00; KEYMAP_HID_REPORT_CONSUMER_LEN];
-pub static mut Mouse_Data_Pack: [u8; 4] = [0x00; 4];
-pub static mut PREV_Mouse_Data_Pack: [u8; 4] = [0x00; 4];
-pub static mut KB_LED_Last_Status: u8 = 0x00;
-pub static mut KB_LED_Cur_Status: u8 = 0x00;
-
-/* memcmp(), as used by the C */
-pub unsafe fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
-    let mut i = 0;
-    while i < n {
-        let (x, y) = (read_volatile(a.add(i)), read_volatile(b.add(i)));
-        if x != y {
-            return x as i32 - y as i32;
-        }
-        i += 1;
-    }
-    0
-}
+});
+// TIM3 produces the current reports. The foreground acknowledges each endpoint
+// independently after its busy flag clears. Both are only accessed inside a
+// critical section, so the pair is always seen consistently.
+pub static CURRENT: Mutex<Cell<UsbPackets>> = Mutex::new(Cell::new(UsbPackets::RELEASED));
+pub static ACKNOWLEDGED: Mutex<Cell<UsbPackets>> = Mutex::new(Cell::new(UsbPackets::RELEASED));
+static KB_LED_Last_Status: AtomicU8 = AtomicU8::new(0x00);
+// Written by the USBFS handler (HID SET_REPORT), read by the foreground.
+pub static KB_LED_Cur_Status: AtomicU8 = AtomicU8::new(0x00);
 
 /*********************************************************************
  * @fn      TIM3_Init
@@ -107,29 +96,13 @@ pub unsafe fn TIM3_IRQHandler() {
             crate::keyboard_led::keyboard_led_tick();
         }
 
-        if memcmp(addr_of!(KB_Data_Pack) as *const u8, addr_of!(PREV_KB_Data_Pack) as *const u8, 8) == 0
-            && memcmp(
-                addr_of!(Consumer_Data_Pack) as *const u8,
-                addr_of!(PREV_Consumer_Data_Pack) as *const u8,
-                KEYMAP_HID_REPORT_CONSUMER_LEN,
-            ) == 0
-            && memcmp(addr_of!(Mouse_Data_Pack) as *const u8, addr_of!(PREV_Mouse_Data_Pack) as *const u8, 4) == 0
-        {
-            crate::smart_keymap::keymap_tick(addr_of_mut!(hid_report));
-            copy_nonoverlapping(
-                addr_of!(hid_report.keyboard) as *const u8,
-                addr_of_mut!(KB_Data_Pack) as *mut u8,
-                8,
-            );
-            copy_nonoverlapping(
-                addr_of!(hid_report.consumer) as *const u8,
-                addr_of_mut!(Consumer_Data_Pack) as *mut u8,
-                KEYMAP_HID_REPORT_CONSUMER_LEN,
-            );
-            Mouse_Data_Pack[0] = hid_report.mouse.pressed_buttons;
-            Mouse_Data_Pack[1] = hid_report.mouse.x as u8;
-            Mouse_Data_Pack[2] = hid_report.mouse.y as u8;
-            Mouse_Data_Pack[3] = hid_report.mouse.vertical_scroll as u8;
+        let in_sync = critical_section::with(|cs| CURRENT.borrow(cs).get() == ACKNOWLEDGED.borrow(cs).get());
+        if in_sync {
+            // SAFETY: hid_report is only used here, and the TIM3 handler does not re-enter.
+            let report = hid_report.get_mut();
+            crate::smart_keymap::keymap_tick(report);
+            let packets = UsbPackets::from(*report);
+            critical_section::with(|cs| CURRENT.borrow(cs).set(packets));
         }
 
         /* Clear interrupt flag */
@@ -189,10 +162,11 @@ pub unsafe fn KB_Sleep_Wakeup_Cfg() {
     EXTI_Init(&EXTI_InitStructure);
 
     // EXTI->INTENR |= MR0 | MR1 | MR3 | MR11
-    let intenr = ch32_hal::pac::EXTI.intenr();
-    intenr.write_value(ch32_hal::pac::exti::regs::Intenr(
-        intenr.read().0 | EXTI_INTENR_MR0 | EXTI_INTENR_MR1 | EXTI_INTENR_MR3 | EXTI_INTENR_MR11,
-    ));
+    ch32_hal::pac::EXTI.intenr().modify(|w| {
+        for line in [0, 1, 3, 11] {
+            w.set_mr(line, true);
+        }
+    });
 }
 
 /*********************************************************************
@@ -200,7 +174,7 @@ pub unsafe fn KB_Sleep_Wakeup_Cfg() {
  */
 pub unsafe fn KB_Scan() {
     crate::keyboard_matrix::keyboard_matrix_scan();
-    write_volatile(addr_of_mut!(KB_Scan_Done), 1);
+    KB_Scan_Done.store(1, Ordering::Relaxed);
 }
 
 /*********************************************************************
@@ -211,9 +185,9 @@ pub unsafe fn KB_Scan_Handle() {}
 /*********************************************************************
  * @fn      KB_LED_Handle
  */
-pub unsafe fn KB_LED_Handle() {
-    let cur = read_volatile(addr_of!(KB_LED_Cur_Status));
-    let last = read_volatile(addr_of!(KB_LED_Last_Status));
+pub fn KB_LED_Handle() {
+    let cur = KB_LED_Cur_Status.load(Ordering::Relaxed);
+    let last = KB_LED_Last_Status.load(Ordering::Relaxed);
     if cur != last {
         if (cur & 0x01) != (last & 0x01) {
             if cur & 0x01 != 0 {
@@ -236,7 +210,7 @@ pub unsafe fn KB_LED_Handle() {
                 printf!("Turn off the SCROLL LED\r\n");
             }
         }
-        write_volatile(addr_of_mut!(KB_LED_Last_Status), cur);
+        KB_LED_Last_Status.store(cur, Ordering::Relaxed);
     }
 }
 
